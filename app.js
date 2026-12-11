@@ -1,11 +1,9 @@
 const app = document.getElementById("app");
-const subStrip = document.getElementById("sub-strip");
+const sideSubsList = document.getElementById("side-subs-list");
 
-// Clean, valid concatenated URL parts
 const YT_WEB = "https://" + "www." + "youtube.com";
 const YT_IMG = "https://" + "i.ytimg." + "com/vi/";
 
-// Working Piped & Invidious instances (used for search AND channel feeds)
 const API_HOSTS = [
   { type: "piped", url: "https://" + "pipedapi.kavin.rocks" },
   { type: "piped", url: "https://" + "api.piped.private.coffee" },
@@ -27,21 +25,39 @@ const DISCOVERY_POOL = [
 const getStore = (k, fallback) => JSON.parse(localStorage.getItem(k)) || fallback;
 const setStore = (k, v) => localStorage.setItem(k, JSON.stringify(v));
 
+function formatViews(n) {
+  if (!n || isNaN(n)) return "";
+  if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M views";
+  if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, "") + "K views";
+  return n + " views";
+}
+
+function formatDuration(sec) {
+  if (!sec || sec <= 0) return "";
+  const m = Math.floor(sec / 60);
+  const s = String(sec % 60).padStart(2, "0");
+  return `${m}:${s}`;
+}
+
+function renderSidebarSubs() {
+  const subs = getStore("yt_subs", []);
+  if (!subs.length) {
+    sideSubsList.innerHTML = `<p class="video-meta" style="padding:4px 12px;">No subscriptions yet</p>`;
+    return;
+  }
+  sideSubsList.innerHTML = subs
+    .map((s) => `<a href="#/channel?id=${s.id}&n=${encodeURIComponent(s.name)}" class="nav-item">👤 ${s.name}</a>`)
+    .join("");
+}
+
 function toggleSubscribe(id, name) {
   if (!id) return false;
   const subs = getStore("yt_subs", []);
   const exists = subs.some((s) => s.id === id);
   const updated = exists ? subs.filter((s) => s.id !== id) : [{ id, name }, ...subs];
   setStore("yt_subs", updated);
-  renderSubStrip();
+  renderSidebarSubs();
   return !exists;
-}
-
-function renderSubStrip() {
-  const subs = getStore("yt_subs", []);
-  subStrip.innerHTML = subs
-    .map((s) => `<a href="#/channel?id=${s.id}&n=${encodeURIComponent(s.name)}" class="sub-pill">${s.name}</a>`)
-    .join("");
 }
 
 function normalizeVideos(rawList, type, fallbackCid = "", fallbackAuthor = "", isRec = false) {
@@ -49,19 +65,24 @@ function normalizeVideos(rawList, type, fallbackCid = "", fallbackAuthor = "", i
     const vid = type === "piped" ? (v.url || "").split("v=")[1] : v.videoId;
     const cid = fallbackCid || (type === "piped" ? (v.uploaderUrl || "").split("/channel/")[1] : v.authorId) || "";
     const author = fallbackAuthor || (type === "piped" ? v.uploaderName : v.author) || "Channel";
+    const views = type === "piped" ? v.views : v.viewCount;
+    const dur = type === "piped" ? v.duration : v.lengthSeconds;
+    const uploadedText = type === "piped" ? (v.uploadedDate || "") : (v.publishedText || "");
     const pub = v.uploaded || (v.published ? v.published * 1000 : Date.now() - idx * 3600000);
     return {
       id: vid || "",
       title: v.title || "Untitled",
       channelTitle: author,
       channelId: cid,
+      views: formatViews(views),
+      duration: formatDuration(dur),
+      uploadedText,
       pubDate: pub,
       thumbnail: YT_IMG + vid + "/hqdefault.jpg",
       isRec
     };
   }).filter((x) => x.id);
 }
-
 async function fetchSearchItems(query) {
   for (const host of API_HOSTS) {
     try {
@@ -78,69 +99,102 @@ async function fetchSearchItems(query) {
   }
   return [];
 }
-async function searchAllYouTube(query) {
-  const urlMatch = query.match(/(?:v=|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
-  if (urlMatch) {
-    window.location.hash = `#/watch?v=${urlMatch[1]}&t=YouTube%20Video`;
-    return;
-  }
 
-  app.innerHTML = `<p class="status-msg">Searching YouTube for "${query}"...</p>`;
-  const items = await fetchSearchItems(query);
-  if (items.length) renderGrid(items);
-  else app.innerHTML = `<p class="status-msg">No results found. Try another search.</p>`;
-}
+async function fetchChannelVideos(channelId, isRec = false, channelName = "") {
+  const lookup = channelName || (DISCOVERY_POOL.find((c) => c.id === channelId)?.name) || "";
+  if (!lookup && !channelId) return [];
 
-// Fetch a channel's latest videos using the working Piped/Invidious hosts
-async function fetchChannelRSS(channelId, isRec = false) {
-  if (!channelId) return [];
-  const key = "ch_v2_" + channelId;
+  const key = "ch_v4_" + (channelId || lookup);
   const cached = getStore(key, null);
   if (cached && Date.now() < cached.expiry) {
     return cached.items.map((v) => ({ ...v, isRec }));
   }
 
-  for (const host of API_HOSTS) {
-    try {
-      const endpoint = host.type === "piped"
-        ? `${host.url}/channel/${channelId}`
-        : `${host.url}/api/v1/channels/${channelId}/videos`;
-      const res = await fetch(endpoint);
-      if (!res.ok) continue;
-      const data = await res.json();
-      const raw = host.type === "piped" ? (data.relatedStreams || []) : (data.videos || data || []);
-      const author = data.name || data.author || "";
-      const items = normalizeVideos(raw, host.type, channelId, author, isRec);
-      if (items.length) {
-        setStore(key, { items, expiry: Date.now() + 30 * 60 * 1000 });
-        return items;
-      }
-    } catch (_) {}
+  const results = await fetchSearchItems(lookup);
+  const filtered = results.filter(
+    (v) => (channelId && v.channelId === channelId) ||
+           v.channelTitle.toLowerCase().includes(lookup.toLowerCase())
+  );
+  const finalItems = (filtered.length ? filtered : results).slice(0, 10).map((v) => ({ ...v, isRec }));
+  if (finalItems.length) {
+    setStore(key, { items: finalItems, expiry: Date.now() + 30 * 60 * 1000 });
   }
-  return [];
+  return finalItems;
 }
 
-async function renderChannel(channelId, channelName) {
-  app.innerHTML = `<p class="status-msg">Loading ${channelName}...</p>`;
-  const videos = await fetchChannelRSS(channelId, false);
-  const isSubbed = getStore("yt_subs", []).some((s) => s.id === channelId);
+// Adjust recommendation weights when user watches, likes (+3), or dislikes (-5)
+function updateAffinity(video, weight = 1) {
+  const kw = getStore("yt_keywords", {});
+  const words = (video.title + " " + video.channelTitle).toLowerCase().split(/\W+/);
+  words.filter((w) => w.length > 3).forEach((w) => {
+    kw[w] = (kw[w] || 0) + weight;
+  });
+  setStore("yt_keywords", kw);
 
-  const header = `
-    <div class="watch-header" style="margin-bottom:20px;">
-      <h1>${channelName}</h1>
-      <button id="ch-sub-btn" class="btn-sub ${isSubbed ? "subscribed" : ""}">
-        ${isSubbed ? "Subscribed ✓" : "Subscribe"}
-      </button>
-    </div>
-  `;
-  renderGrid(videos, header);
-
-  document.getElementById("ch-sub-btn").onclick = (e) => {
-    const nowSub = toggleSubscribe(channelId, channelName);
-    e.target.textContent = nowSub ? "Subscribed ✓" : "Subscribe";
-    e.target.classList.toggle("subscribed", nowSub);
-  };
+  if (video.channelId) {
+    const chScore = getStore("yt_ch_scores", {});
+    chScore[video.channelId] = (chScore[video.channelId] || 0) + weight * 2;
+    setStore("yt_ch_scores", chScore);
+  }
 }
+
+function toggleReaction(video, type) {
+  const liked = getStore("yt_liked", []);
+  const disliked = getStore("yt_disliked", []);
+
+  if (type === "like") {
+    const exists = liked.some((v) => v.id === video.id);
+    setStore("yt_liked", exists ? liked.filter((v) => v.id !== video.id) : [video, ...liked]);
+    setStore("yt_disliked", disliked.filter((id) => id !== video.id));
+    updateAffinity(video, exists ? -3 : 3);
+    return exists ? "none" : "like";
+  } else {
+    const exists = disliked.includes(video.id);
+    setStore("yt_disliked", exists ? disliked.filter((id) => id !== video.id) : [video.id, ...disliked]);
+    setStore("yt_liked", liked.filter((v) => v.id !== video.id));
+    updateAffinity(video, exists ? 5 : -5);
+    return exists ? "none" : "dislike";
+  }
+}
+async function renderForYou(topic = "All") {
+  if (topic !== "All") {
+    app.innerHTML = `<p class="status-msg">Loading ${topic} videos...</p>`;
+    const items = await fetchSearchItems(topic);
+    return renderGrid(items);
+  }
+
+  app.innerHTML = `<p class="status-msg">Building your MyTube feed...</p>`;
+  const subs = getStore("yt_subs", []);
+  const subIds = new Set(subs.map((s) => s.id));
+  const kw = getStore("yt_keywords", {});
+  const chScores = getStore("yt_ch_scores", {});
+  const history = getStore("yt_history", []);
+  const disliked = new Set(getStore("yt_disliked", []));
+
+  const recChannels = DISCOVERY_POOL.filter((c) => !subIds.has(c.id))
+    .map((c) => ({
+      ...c,
+      s: c.tags.reduce((a, t) => a + (kw[t] || 0), 0) + (chScores[c.id] || 0) + Math.random()
+    }))
+    .sort((a, b) => b.s - a.s)
+    .slice(0, 4);
+
+  const tasks = [
+    ...subs.slice(0, 8).map((s) => fetchChannelVideos(s.id, false, s.name)),
+    ...recChannels.map((c) => fetchChannelVideos(c.id, true, c.name))
+  ];
+  const all = (await Promise.all(tasks)).flat().filter((v) => !disliked.has(v.id));
+
+  const now = Date.now();
+  all.sort((a, b) => {
+    const hIds = new Set(history.map((h) => h.id));
+    const scoreA = (chScores[a.channelId] || 0) + (hIds.has(a.id) ? -200 : 0) - (now - a.pubDate) / 3600000;
+    const scoreB = (chScores[b.channelId] || 0) + (hIds.has(b.id) ? -200 : 0) - (now - b.pubDate) / 3600000;
+    return scoreB - scoreA;
+  });
+  renderGrid(all.slice(0, 30));
+}
+
 async function renderSubscriptionsFeed() {
   const subs = getStore("yt_subs", []);
   if (!subs.length) {
@@ -148,66 +202,55 @@ async function renderSubscriptionsFeed() {
     return;
   }
   app.innerHTML = `<p class="status-msg">Loading your subscriptions...</p>`;
-  const results = await Promise.all(subs.slice(0, 15).map((s) => fetchChannelRSS(s.id, false)));
-  const videos = results.flat().sort((a, b) => b.pubDate - a.pubDate);
-  renderGrid(videos.slice(0, 36));
+  const results = await Promise.all(subs.slice(0, 12).map((s) => fetchChannelVideos(s.id, false, s.name)));
+  renderGrid(results.flat().slice(0, 36));
 }
 
-async function renderForYou(latestOnly = false) {
-  app.innerHTML = `<p class="status-msg">Building your MyTube feed...</p>`;
-  const subs = getStore("yt_subs", []);
-  const subIds = new Set(subs.map((s) => s.id));
-  const kw = getStore("yt_keywords", {});
-  const history = getStore("yt_history", []);
+async function renderChannel(channelId, channelName) {
+  app.innerHTML = `<p class="status-msg">Loading ${channelName}...</p>`;
+  const videos = await fetchChannelVideos(channelId, false, channelName);
+  const isSubbed = getStore("yt_subs", []).some((s) => s.id === channelId);
+  const header = `
+    <div class="watch-bar" style="margin-bottom:20px;">
+      <h1>${channelName}</h1>
+      <button id="ch-sub-btn" class="btn-sub ${isSubbed ? "subscribed" : ""}">
+        ${isSubbed ? "Subscribed ✓" : "Subscribe"}
+      </button>
+    </div>
+  `;
+  renderGrid(videos, header);
+  document.getElementById("ch-sub-btn").onclick = (e) => {
+    const nowSub = toggleSubscribe(channelId, channelName);
+    e.target.textContent = nowSub ? "Subscribed ✓" : "Subscribe";
+    e.target.classList.toggle("subscribed", nowSub);
+  };
+}
 
-  const recChannels = latestOnly
-    ? []
-    : DISCOVERY_POOL.filter((c) => !subIds.has(c.id))
-        .map((c) => ({ ...c, s: c.tags.reduce((a, t) => a + (kw[t] || 0), 0) + Math.random() }))
-        .sort((a, b) => b.s - a.s)
-        .slice(0, 4);
-
-  const tasks = [
-    ...subs.slice(0, 10).map((s) => fetchChannelRSS(s.id, false)),
-    ...recChannels.map((c) => fetchChannelRSS(c.id, true))
-  ];
-  const all = (await Promise.all(tasks)).flat();
-  if (!all.length) {
-    app.innerHTML = `<p class="status-msg">Could not reach channel feeds right now. Try searching above!</p>`;
+function renderSavedList(key, emptyMsg, heading) {
+  const list = getStore(key, []);
+  if (!list.length) {
+    app.innerHTML = `<p class="status-msg">${emptyMsg}</p>`;
     return;
   }
-
-  const now = Date.now();
-  all.sort((a, b) => {
-    const scoreA = (latestOnly ? 0 : (history.includes(a.id) ? -200 : 0)) - (now - a.pubDate) / 3600000;
-    const scoreB = (latestOnly ? 0 : (history.includes(b.id) ? -200 : 0)) - (now - b.pubDate) / 3600000;
-    return scoreB - scoreA;
-  });
-  renderGrid(all.slice(0, 30));
+  renderGrid(list, `<h2 style="margin-bottom:16px;">${heading}</h2>`);
 }
-
-function recordWatch(vid, title, author) {
-  const history = getStore("yt_history", []);
-  if (!history.includes(vid)) setStore("yt_history", [vid, ...history].slice(0, 150));
-  const kw = getStore("yt_keywords", {});
-  (title + " " + author).toLowerCase().split(/\W+/).filter((w) => w.length > 3).forEach((w) => (kw[w] = (kw[w] || 0) + 1));
-  setStore("yt_keywords", kw);
-}
-
 function cardHtml(v) {
-  const href = `#/watch?v=${v.id}&c=${v.channelId}&t=${encodeURIComponent(v.title)}&a=${encodeURIComponent(v.channelTitle)}`;
+  const href = `#/watch?v=${v.id}&c=${v.channelId}&t=${encodeURIComponent(v.title)}&a=${encodeURIComponent(v.channelTitle)}&vw=${encodeURIComponent(v.views || "")}&dt=${encodeURIComponent(v.uploadedText || "")}`;
+  const stats = [v.views, v.uploadedText].filter(Boolean).join(" • ");
   return `
     <div class="video-card">
       <a href="${href}" style="text-decoration:none;color:inherit;">
         <div class="thumb-box">
           ${v.isRec ? `<span class="badge-rec">Recommended</span>` : ""}
+          ${v.duration ? `<span class="duration-badge">${v.duration}</span>` : ""}
           <img src="${v.thumbnail}" alt="" loading="lazy" />
         </div>
-        <div class="video-title" style="margin-top:8px;">${v.title}</div>
+        <div class="video-title">${v.title}</div>
       </a>
       <a href="#/channel?id=${v.channelId}&n=${encodeURIComponent(v.channelTitle)}" class="video-meta" style="text-decoration:none;">
         ${v.channelTitle}
       </a>
+      ${stats ? `<span class="video-meta" style="margin-top:0;">${stats}</span>` : ""}
     </div>
   `;
 }
@@ -221,68 +264,75 @@ async function renderWatch(params) {
   const cid = params.get("c") || "";
   const title = params.get("t") || "YouTube Video";
   const author = params.get("a") || "Channel";
+  const views = params.get("vw") || "";
+  const uploadedText = params.get("dt") || "";
 
-  recordWatch(vid, title, author);
+  const videoObj = { id: vid, channelId: cid, title, channelTitle: author, views, uploadedText, thumbnail: YT_IMG + vid + "/hqdefault.jpg" };
+  const history = getStore("yt_history", []).filter((h) => h.id !== vid);
+  setStore("yt_history", [videoObj, ...history].slice(0, 100));
+  updateAffinity(videoObj, 1);
+
   const isSubbed = getStore("yt_subs", []).some((s) => s.id === cid);
+  const isLiked = getStore("yt_liked", []).some((v) => v.id === vid);
+  const isDisliked = getStore("yt_disliked", []).includes(vid);
+  const embedHost = "https://" + "www.youtube-nocookie." + "com/embed/";
 
   app.innerHTML = `
     <div class="watch-layout">
       <div>
-        <div class="player-box">
-          <iframe src="${YT_WEB}/embed/${vid}?autoplay=1" allowfullscreen></iframe>
-        </div>
-        <div class="watch-header">
-          <div>
-            <h1 style="font-size:1.25rem;margin-bottom:6px;">${title}</h1>
-            <a href="#/channel?id=${cid}&n=${encodeURIComponent(author)}" class="video-meta" style="text-decoration:none;">${author}</a>
+        <div class="player-box"><iframe src="${embedHost}${vid}?autoplay=1" allowfullscreen></iframe></div>
+        <h1 style="font-size:1.25rem;margin-top:12px;">${title}</h1>
+        <div class="watch-bar">
+          <div style="display:flex;align-items:center;gap:14px;">
+            <a href="#/channel?id=${cid}&n=${encodeURIComponent(author)}" style="color:#fff;font-weight:700;text-decoration:none;">${author}</a>
+            ${cid ? `<button id="watch-sub-btn" class="btn-sub ${isSubbed ? "subscribed" : ""}">${isSubbed ? "Subscribed ✓" : "Subscribe"}</button>` : ""}
           </div>
-          ${cid ? `<button id="watch-sub-btn" class="btn-sub ${isSubbed ? "subscribed" : ""}">${isSubbed ? "Subscribed ✓" : "Subscribe"}</button>` : ""}
+          <div class="action-pills">
+            <div class="pill-group">
+              <button id="like-btn" class="pill-btn ${isLiked ? "active" : ""}">👍 Like</button>
+              <button id="dislike-btn" class="pill-btn ${isDisliked ? "active" : ""}">👎</button>
+            </div>
+            <a href="${YT_WEB}/watch?v=${vid}" target="_blank" rel="noopener" class="pill-btn" style="background:#272727;border-radius:20px;text-decoration:none;">↗ YouTube</a>
+          </div>
+        </div>
+        <div class="stats-box">
+          <strong>${[views, uploadedText].filter(Boolean).join(" • ") || "YouTube Video"}</strong>
+          <p style="margin-top:6px;color:#aaa;">Liking boosts this channel & topic in your MyTube feed. Disliking hides this video and lowers similar recommendations.</p>
         </div>
       </div>
-      <aside id="related-sidebar" style="display:flex;flex-direction:column;gap:14px;">
-        <p class="video-meta">Loading related videos...</p>
-      </aside>
+      <aside id="related-sidebar" style="display:flex;flex-direction:column;gap:14px;"><p class="video-meta">Loading related videos...</p></aside>
     </div>
   `;
 
-  const btn = document.getElementById("watch-sub-btn");
-  if (btn) {
-    btn.onclick = () => {
-      const nowSub = toggleSubscribe(cid, author);
-      btn.textContent = nowSub ? "Subscribed ✓" : "Subscribe";
-      btn.classList.toggle("subscribed", nowSub);
-    };
-  }
+  const subBtn = document.getElementById("watch-sub-btn");
+  if (subBtn) subBtn.onclick = () => { const s = toggleSubscribe(cid, author); subBtn.textContent = s ? "Subscribed ✓" : "Subscribe"; subBtn.classList.toggle("subscribed", s); };
+
+  const likeBtn = document.getElementById("like-btn");
+  const dislikeBtn = document.getElementById("dislike-btn");
+  likeBtn.onclick = () => { const st = toggleReaction(videoObj, "like"); likeBtn.classList.toggle("active", st === "like"); dislikeBtn.classList.remove("active"); };
+  dislikeBtn.onclick = () => { const st = toggleReaction(videoObj, "dislike"); dislikeBtn.classList.toggle("active", st === "dislike"); likeBtn.classList.remove("active"); };
 
   const related = await fetchSearchItems(title.split(" ").slice(0, 4).join(" "));
   const sidebar = document.getElementById("related-sidebar");
   if (sidebar) sidebar.innerHTML = related.filter((v) => v.id !== vid).slice(0, 8).map(cardHtml).join("");
 }
 
-document.getElementById("search-form").onsubmit = (e) => {
-  e.preventDefault();
-  const q = document.getElementById("search-input").value.trim();
-  if (q) window.location.hash = "#/search?q=" + encodeURIComponent(q);
-};
-
-document.querySelectorAll(".chip").forEach((btn) => {
-  btn.onclick = () => {
-    document.querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
-    btn.classList.add("active");
-    window.location.hash = btn.dataset.route;
-  };
-});
+document.getElementById("menu-toggle").onclick = () => document.getElementById("sidebar").classList.toggle("collapsed");
+document.getElementById("search-form").onsubmit = (e) => { e.preventDefault(); const q = document.getElementById("search-input").value.trim(); if (q) window.location.hash = "#/search?q=" + encodeURIComponent(q); };
+document.querySelectorAll(".chip[data-topic]").forEach((btn) => { btn.onclick = () => { document.querySelectorAll(".chip").forEach((c) => c.classList.remove("active")); btn.classList.add("active"); window.location.hash = "#/"; renderForYou(btn.dataset.topic); }; });
 
 function router() {
-  renderSubStrip();
+  renderSidebarSubs();
   const hash = window.location.hash || "#/";
   const params = new URLSearchParams(hash.split("?")[1] || "");
+  document.querySelectorAll(".nav-item").forEach((n) => n.classList.toggle("active", n.dataset.nav === hash.split("?")[0]));
   if (hash.startsWith("#/watch")) renderWatch(params);
-  else if (hash.startsWith("#/search")) searchAllYouTube(params.get("q") || "");
+  else if (hash.startsWith("#/search")) fetchSearchItems(params.get("q") || "").then(renderGrid);
   else if (hash.startsWith("#/channel")) renderChannel(params.get("id"), params.get("n") || "Channel");
   else if (hash.startsWith("#/subs")) renderSubscriptionsFeed();
-  else if (hash.startsWith("#/latest")) renderForYou(true);
-  else renderForYou(false);
+  else if (hash.startsWith("#/history")) renderSavedList("yt_history", "No watch history yet.", "Watch History");
+  else if (hash.startsWith("#/liked")) renderSavedList("yt_liked", "No liked videos yet.", "Liked Videos");
+  else renderForYou("All");
 }
 
 window.addEventListener("hashchange", router);
