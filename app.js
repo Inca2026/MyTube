@@ -2,17 +2,11 @@ const app = document.getElementById("app");
 const subStrip = document.getElementById("sub-strip");
 
 // Clean, valid concatenated URL parts
-const YT_WEB = "https://" + "https://youtube.com";
-const YT_IMG = "https://" + "i.ytimg.com/vi/";
+const YT_WEB = "https://" + "www." + "youtube.com";
+const YT_IMG = "https://" + "i.ytimg." + "com/vi/";
 
-// General CORS relays (less likely to be blocked than Piped domains)
-const CORS_PROXIES = [
-  "https://" + "api.allorigins.win/raw?url=",
-  "https://" + "api.codetabs.com/v1/proxy?quest="
-];
-
-// Active Piped & Invidious search endpoints
-const SEARCH_HOSTS = [
+// Working Piped & Invidious instances (used for search AND channel feeds)
+const API_HOSTS = [
   { type: "piped", url: "https://" + "pipedapi.kavin.rocks" },
   { type: "piped", url: "https://" + "api.piped.private.coffee" },
   { type: "inv", url: "https://" + "inv.nadeko.net" },
@@ -50,8 +44,26 @@ function renderSubStrip() {
     .join("");
 }
 
+function normalizeVideos(rawList, type, fallbackCid = "", fallbackAuthor = "", isRec = false) {
+  return rawList.map((v, idx) => {
+    const vid = type === "piped" ? (v.url || "").split("v=")[1] : v.videoId;
+    const cid = fallbackCid || (type === "piped" ? (v.uploaderUrl || "").split("/channel/")[1] : v.authorId) || "";
+    const author = fallbackAuthor || (type === "piped" ? v.uploaderName : v.author) || "Channel";
+    const pub = v.uploaded || (v.published ? v.published * 1000 : Date.now() - idx * 3600000);
+    return {
+      id: vid || "",
+      title: v.title || "Untitled",
+      channelTitle: author,
+      channelId: cid,
+      pubDate: pub,
+      thumbnail: YT_IMG + vid + "/hqdefault.jpg",
+      isRec
+    };
+  }).filter((x) => x.id);
+}
+
 async function fetchSearchItems(query) {
-  for (const host of SEARCH_HOSTS) {
+  for (const host of API_HOSTS) {
     try {
       const endpoint = host.type === "piped"
         ? `${host.url}/search?q=${encodeURIComponent(query)}&filter=videos`
@@ -60,26 +72,13 @@ async function fetchSearchItems(query) {
       if (!res.ok) continue;
       const data = await res.json();
       const raw = host.type === "piped" ? (data.items || []) : (Array.isArray(data) ? data : []);
-      const items = raw.map((v) => {
-        const vid = host.type === "piped" ? (v.url || "").split("v=")[1] : v.videoId;
-        const cid = host.type === "piped" ? (v.uploaderUrl || "").split("/channel/")[1] : v.authorId;
-        return {
-          id: vid || "",
-          title: v.title,
-          channelTitle: host.type === "piped" ? v.uploaderName : v.author,
-          channelId: cid || "",
-          pubDate: Date.now(),
-          thumbnail: YT_IMG + vid + "/hqdefault.jpg",
-          isRec: false
-        };
-      }).filter((x) => x.id);
+      const items = normalizeVideos(raw, host.type);
       if (items.length) return items;
     } catch (_) {}
   }
   return [];
 }
 async function searchAllYouTube(query) {
-  // 1. If user pasted a YouTube video link, play it directly
   const urlMatch = query.match(/(?:v=|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
   if (urlMatch) {
     window.location.hash = `#/watch?v=${urlMatch[1]}&t=YouTube%20Video`;
@@ -88,55 +87,34 @@ async function searchAllYouTube(query) {
 
   app.innerHTML = `<p class="status-msg">Searching YouTube for "${query}"...</p>`;
   const items = await fetchSearchItems(query);
-  if (items.length) return renderGrid(items);
-
-  // 2. Fallback if Chromebook firewall blocks external Piped/Invidious APIs
-  const subs = getStore("yt_subs", []);
-  const pool = [...subs, ...DISCOVERY_POOL];
-  const cachedAll = (await Promise.all(pool.map((c) => fetchChannelRSS(c.id, false)))).flat();
-  const q = query.toLowerCase();
-  const localMatches = cachedAll.filter(
-    (v) => v.title.toLowerCase().includes(q) || v.channelTitle.toLowerCase().includes(q)
-  );
-
-  const banner = `<p class="status-msg" style="padding:12px;">External search is blocked by your network—showing matching feed videos (or paste a YouTube video URL to play directly).</p>`;
-  renderGrid(localMatches, banner);
+  if (items.length) renderGrid(items);
+  else app.innerHTML = `<p class="status-msg">No results found. Try another search.</p>`;
 }
 
-// Fetch official YouTube XML RSS feed via CORS proxy and parse with DOMParser
+// Fetch a channel's latest videos using the working Piped/Invidious hosts
 async function fetchChannelRSS(channelId, isRec = false) {
-  const key = "rss_" + channelId;
+  if (!channelId) return [];
+  const key = "ch_v2_" + channelId;
   const cached = getStore(key, null);
-  if (cached && Date.now() < cached.expiry) return cached.items;
+  if (cached && Date.now() < cached.expiry) {
+    return cached.items.map((v) => ({ ...v, isRec }));
+  }
 
-  const feedUrl = YT_WEB + "/feeds/videos.xml?channel_id=" + channelId;
-  for (const proxy of CORS_PROXIES) {
+  for (const host of API_HOSTS) {
     try {
-      const res = await fetch(proxy + encodeURIComponent(feedUrl));
+      const endpoint = host.type === "piped"
+        ? `${host.url}/channel/${channelId}`
+        : `${host.url}/api/v1/channels/${channelId}/videos`;
+      const res = await fetch(endpoint);
       if (!res.ok) continue;
-      const xmlText = await res.text();
-      const doc = new DOMParser().parseFromString(xmlText, "text/xml");
-      const entries = Array.from(doc.querySelectorAll("entry"));
-      if (!entries.length) continue;
-
-      const items = entries.map((el) => {
-        const vid = el.getElementsByTagName("yt:videoId")[0]?.textContent || "";
-        const title = el.querySelector("title")?.textContent || "Untitled";
-        const author = el.querySelector("author > name")?.textContent || "Channel";
-        const pub = el.querySelector("published")?.textContent || "";
-        return {
-          id: vid,
-          title,
-          channelTitle: author,
-          channelId,
-          pubDate: new Date(pub).getTime(),
-          thumbnail: YT_IMG + vid + "/hqdefault.jpg",
-          isRec
-        };
-      });
-
-      setStore(key, { items, expiry: Date.now() + 30 * 60 * 1000 });
-      return items;
+      const data = await res.json();
+      const raw = host.type === "piped" ? (data.relatedStreams || []) : (data.videos || data || []);
+      const author = data.name || data.author || "";
+      const items = normalizeVideos(raw, host.type, channelId, author, isRec);
+      if (items.length) {
+        setStore(key, { items, expiry: Date.now() + 30 * 60 * 1000 });
+        return items;
+      }
     } catch (_) {}
   }
   return [];
@@ -195,7 +173,7 @@ async function renderForYou(latestOnly = false) {
   ];
   const all = (await Promise.all(tasks)).flat();
   if (!all.length) {
-    app.innerHTML = `<p class="status-msg">Could not reach RSS proxies on this network. Try pasting a YouTube video link into the search bar!</p>`;
+    app.innerHTML = `<p class="status-msg">Could not reach channel feeds right now. Try searching above!</p>`;
     return;
   }
 
@@ -261,7 +239,9 @@ async function renderWatch(params) {
           ${cid ? `<button id="watch-sub-btn" class="btn-sub ${isSubbed ? "subscribed" : ""}">${isSubbed ? "Subscribed ✓" : "Subscribe"}</button>` : ""}
         </div>
       </div>
-      <aside id="related-sidebar" style="display:flex;flex-direction:column;gap:14px;"></aside>
+      <aside id="related-sidebar" style="display:flex;flex-direction:column;gap:14px;">
+        <p class="video-meta">Loading related videos...</p>
+      </aside>
     </div>
   `;
 
@@ -273,6 +253,10 @@ async function renderWatch(params) {
       btn.classList.toggle("subscribed", nowSub);
     };
   }
+
+  const related = await fetchSearchItems(title.split(" ").slice(0, 4).join(" "));
+  const sidebar = document.getElementById("related-sidebar");
+  if (sidebar) sidebar.innerHTML = related.filter((v) => v.id !== vid).slice(0, 8).map(cardHtml).join("");
 }
 
 document.getElementById("search-form").onsubmit = (e) => {
