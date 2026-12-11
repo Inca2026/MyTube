@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MyTube — Personalized YouTube Frontend</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <a href="#/" class="brand" aria-label="MyTube Home">
+        <span class="brand-icon">▶</span>
+        <span class="brand-text">MyTube</span>
+      </a>
+    </div>
+
+    <form id="search-form" class="search-box" role="search">
+      <input
+        type="search"
+        id="search-input"
+        placeholder="Search YouTube to watch or subscribe..."
+        autocomplete="off"
+        required
+      />
+      <button type="submit">Search</button>
+    </form>
+
+    <div class="topbar-right">
+      <a href="#/subs" class="btn-primary" style="text-decoration:none;">
+        Subscriptions
+      </a>
+    </div>
+  </header>
+
+  <nav id="topic-bar" class="topic-bar" aria-label="Feed Filters">
+    <button class="chip active" data-route="#/">For You</button>
+    <button class="chip" data-route="#/subs">Subscriptions Feed</button>
+    <button class="chip" data-route="#/latest">Latest Uploads</button>
+  </nav>
+
+  <section id="sub-strip" class="sub-strip" aria-label="Subscribed Channels"></section>
+
+  <main id="app" class="main-content" aria-live="polite">
+    <p class="status-msg">Loading MyTube feed...</p>
+  </main>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
